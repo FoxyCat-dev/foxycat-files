@@ -341,7 +341,7 @@ pub fn run_files(locale: Locale, initial_arg: Option<String>) -> Result<(), Stri
     let worker_slot = ChannelSlot::new(worker_rx);
     let (shell_broadcast, _shell_events) = channel();
     let window_id = window::Id::unique();
-    let initial_size = Size::new(1000.0, 580.0);
+    let initial_size = Size::new(1000.0, 540.0);
     let boot = move || {
         let mut app = FilesApp {
             window: Some(window_id),
