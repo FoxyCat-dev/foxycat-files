@@ -7,12 +7,14 @@ use foxycat_ui::iced::alignment;
 use foxycat_ui::iced::mouse;
 use foxycat_ui::iced::widget::canvas::{self, Program};
 use foxycat_ui::iced::widget::text::{LineHeight, Shaping};
+use foxycat_ui::iced::widget::text_input::{Status as TextInputStatus, Style as TextInputStyle};
 use foxycat_ui::iced::widget::{
-    Space, button, column, container, mouse_area, row, scrollable, stack, text, text_input,
+    Space, button, column, container, image as image_widget, mouse_area, row, scrollable, stack,
+    text, text_input,
 };
 use foxycat_ui::iced::{
-    Alignment, Color, Element, Event as IcedEvent, Length, Pixels, Point, Rectangle, Renderer,
-    Size, Theme,
+    Alignment, Background, Border, Color, Element, Event as IcedEvent, Length, Pixels, Point,
+    Rectangle, Renderer, Size, Theme,
 };
 use foxycat_ui::style;
 use foxycat_ui::theme::{Color as TokenColor, Theme as FoxyTheme};
@@ -22,7 +24,7 @@ use crate::app::{ConflictState, FilesApp, Message, Modal, ProgressState};
 use crate::fs_ops::is_symlink_dir;
 use crate::locale::format_size;
 use crate::locale::format_timestamp;
-use crate::mime::{icon_handle, mime_display_name};
+use crate::mime::{IconKind, icon_handle, mime_display_name};
 use crate::model::{
     ConfirmKind, ContextAction, ContextTarget, DropTarget, ViewMetrics, ViewMode, context_actions,
     file_type_label, sidebar_width, status_height, toolbar_height, truncate_text,
@@ -34,6 +36,191 @@ fn token_color(color: TokenColor) -> Color {
 
 fn ui_font(tokens: &FoxyTheme) -> foxycat_ui::iced::Font {
     style::ui_font(tokens)
+}
+
+fn flat_border(radius: f32) -> Border {
+    Border {
+        color: Color::TRANSPARENT,
+        width: 0.0,
+        radius: radius.into(),
+    }
+}
+
+/// Window chrome (toolbar, places panel, status bar): flat surface without a
+/// decorative outline, matching Dolphin/Breeze's calm window regions.
+fn chrome_container(tokens: &FoxyTheme) -> foxycat_ui::iced::widget::container::Style {
+    foxycat_ui::iced::widget::container::Style {
+        text_color: Some(token_color(tokens.colors.text)),
+        background: Some(Background::Color(token_color(tokens.colors.surface))),
+        border: flat_border(0.0),
+        ..Default::default()
+    }
+}
+
+/// Elevated dialog surface: a borderless rounded card separated by the scrim.
+fn dialog_container(tokens: &FoxyTheme) -> foxycat_ui::iced::widget::container::Style {
+    foxycat_ui::iced::widget::container::Style {
+        text_color: Some(token_color(tokens.colors.text)),
+        background: Some(Background::Color(token_color(style::mix(
+            tokens.colors.surface,
+            tokens.colors.background,
+            0.12,
+        )))),
+        border: flat_border(tokens.radii.large),
+        ..Default::default()
+    }
+}
+
+/// Flat toolbar/places/menu button: transparent at rest, soft tinted hover,
+/// and a restrained secondary-accent tint for active toggles (no outlines).
+fn flat_button(tokens: &FoxyTheme, active: bool, status: button::Status) -> button::Style {
+    let colors = &tokens.colors;
+    let base = colors.surface;
+    let ink = colors.text;
+    let (background, text_color) = match (active, status) {
+        (true, button::Status::Active) => (
+            Some(Background::Color(token_color(style::mix(
+                base,
+                colors.secondary,
+                0.24,
+            )))),
+            ink,
+        ),
+        (true, button::Status::Hovered) => (
+            Some(Background::Color(token_color(style::mix(
+                base,
+                colors.secondary,
+                0.32,
+            )))),
+            ink,
+        ),
+        (true, button::Status::Pressed) => (
+            Some(Background::Color(token_color(style::mix(
+                base,
+                colors.secondary,
+                0.42,
+            )))),
+            ink,
+        ),
+        (true, button::Status::Disabled) => (None, colors.text_muted),
+        (false, button::Status::Active) => (None, ink),
+        (false, button::Status::Hovered) => (
+            Some(Background::Color(token_color(style::mix(base, ink, 0.08)))),
+            ink,
+        ),
+        (false, button::Status::Pressed) => (
+            Some(Background::Color(token_color(style::mix(base, ink, 0.14)))),
+            ink,
+        ),
+        (false, button::Status::Disabled) => (None, colors.text_muted),
+    };
+    button::Style {
+        background,
+        text_color: token_color(text_color),
+        border: flat_border(tokens.radii.small),
+        shadow: Default::default(),
+        ..Default::default()
+    }
+}
+
+/// Borderless secondary dialog button: a slightly raised fill at rest,
+/// brighter on hover, darker while pressed.
+fn subtle_button(tokens: &FoxyTheme, status: button::Status) -> button::Style {
+    let colors = &tokens.colors;
+    let background = match status {
+        button::Status::Active => Some(Background::Color(token_color(style::mix(
+            colors.surface,
+            colors.text,
+            0.05,
+        )))),
+        button::Status::Hovered => Some(Background::Color(token_color(style::mix(
+            colors.surface,
+            colors.text,
+            0.12,
+        )))),
+        button::Status::Pressed => Some(Background::Color(token_color(style::mix(
+            colors.surface,
+            colors.text,
+            0.19,
+        )))),
+        button::Status::Disabled => None,
+    };
+    let text_color = if matches!(status, button::Status::Disabled) {
+        colors.text_muted
+    } else {
+        colors.text
+    };
+    button::Style {
+        background,
+        text_color: token_color(text_color),
+        border: flat_border(tokens.radii.small),
+        shadow: Default::default(),
+        ..Default::default()
+    }
+}
+
+/// Primary dialog action: filled FoxyCat accent, borderless, compact radius.
+fn primary_button(tokens: &FoxyTheme, status: button::Status) -> button::Style {
+    let mut style = style::primary_button(tokens, status);
+    style.border = flat_border(tokens.radii.small);
+    style
+}
+
+/// Breeze-like line edit: dark inset field with a faint resting edge and a
+/// clear focus ring.
+fn field_input(tokens: &FoxyTheme, status: TextInputStatus) -> TextInputStyle {
+    let colors = &tokens.colors;
+    let focused = matches!(status, TextInputStatus::Focused { .. });
+    let hovered = matches!(status, TextInputStatus::Hovered)
+        || matches!(status, TextInputStatus::Focused { is_hovered: true });
+    let disabled = matches!(status, TextInputStatus::Disabled);
+    let background = if disabled {
+        style::mix(colors.surface, colors.background, 0.5)
+    } else {
+        colors.background
+    };
+    let border_color = if focused {
+        colors.focus_ring
+    } else if hovered {
+        style::mix(colors.background, colors.border, 0.42)
+    } else if disabled {
+        style::mix(colors.background, colors.surface, 0.4)
+    } else {
+        style::mix(colors.background, colors.border, 0.26)
+    };
+    TextInputStyle {
+        background: Background::Color(token_color(background)),
+        border: Border {
+            color: token_color(border_color),
+            width: if focused { 2.0 } else { 1.0 },
+            radius: tokens.radii.small.into(),
+        },
+        icon: token_color(if disabled {
+            colors.text_muted
+        } else {
+            colors.text
+        }),
+        placeholder: token_color(colors.text_muted),
+        value: token_color(if disabled {
+            colors.text_muted
+        } else {
+            colors.text
+        }),
+        selection: token_color(TokenColor::new(
+            colors.secondary.r,
+            colors.secondary.g,
+            colors.secondary.b,
+            0x73,
+        )),
+    }
+}
+
+fn fill_rounded_rect(frame: &mut canvas::Frame, bounds: Rectangle, radius: f32, color: Color) {
+    if bounds.width <= 0.0 || bounds.height <= 0.0 {
+        return;
+    }
+    let path = canvas::Path::rounded_rectangle(bounds.position(), bounds.size(), radius.into());
+    frame.fill(&path, color);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -61,29 +248,6 @@ fn fill_text(
     });
 }
 
-fn draw_border(frame: &mut canvas::Frame, bounds: Rectangle, color: Color, width: f32) {
-    frame.fill_rectangle(
-        Point::new(bounds.x, bounds.y),
-        Size::new(bounds.width, width),
-        color,
-    );
-    frame.fill_rectangle(
-        Point::new(bounds.x, bounds.y + bounds.height - width),
-        Size::new(bounds.width, width),
-        color,
-    );
-    frame.fill_rectangle(
-        Point::new(bounds.x, bounds.y),
-        Size::new(width, bounds.height),
-        color,
-    );
-    frame.fill_rectangle(
-        Point::new(bounds.x + bounds.width - width, bounds.y),
-        Size::new(width, bounds.height),
-        color,
-    );
-}
-
 fn draw_content(app: &FilesApp, frame: &mut canvas::Frame, size: Size) {
     let tokens = &app.tokens;
     let background = token_color(tokens.colors.background);
@@ -95,23 +259,21 @@ fn draw_content(app: &FilesApp, frame: &mut canvas::Frame, size: Size) {
     let small = tokens.typography.font_size_small;
     let selection_color = token_color(style::mix(
         tokens.colors.background,
-        tokens.colors.primary,
-        0.25,
+        tokens.colors.secondary,
+        0.28,
     ));
     let cut_color = token_color(style::mix(
         tokens.colors.background,
         tokens.colors.warning,
-        0.18,
+        0.12,
     ));
     let hover_color = token_color(style::mix(
         tokens.colors.background,
         tokens.colors.secondary,
-        0.22,
+        0.42,
     ));
     let text_color = token_color(tokens.colors.text);
     let muted_color = token_color(tokens.colors.text_muted);
-    let accent = token_color(tokens.colors.primary);
-    let secondary = token_color(tokens.colors.secondary);
 
     for index in metrics.visible_range(items.len(), app.scroll_offset, size.height) {
         let entry = &items[index];
@@ -137,14 +299,12 @@ fn draw_content(app: &FilesApp, frame: &mut canvas::Frame, size: Size) {
             height: rect.height - 4.0,
         };
         if selected {
-            frame.fill_rectangle(cell.position(), cell.size(), selection_color);
-            draw_border(frame, cell, accent, 1.0);
+            fill_rounded_rect(frame, cell, tokens.radii.small, selection_color);
         } else if cut {
-            frame.fill_rectangle(cell.position(), cell.size(), cut_color);
+            fill_rounded_rect(frame, cell, tokens.radii.small, cut_color);
         }
         if hovered {
-            frame.fill_rectangle(cell.position(), cell.size(), hover_color);
-            draw_border(frame, cell, secondary, 2.0);
+            fill_rounded_rect(frame, cell, tokens.radii.small, hover_color);
         }
         let handle = icon_handle(entry.icon_kind(), entry.icon_path.as_deref());
         match app.settings.view {
@@ -291,22 +451,40 @@ fn draw_content(app: &FilesApp, frame: &mut canvas::Frame, size: Size) {
     let total_height = metrics.total_height(items.len());
     if total_height > size.height + 1.0 {
         let track_x = size.width - 7.0;
-        frame.fill_rectangle(
-            Point::new(track_x, 4.0),
-            Size::new(4.0, size.height - 8.0),
-            token_color(style::mix(
-                tokens.colors.background,
-                tokens.colors.surface,
-                0.8,
-            )),
+        let track_color = token_color(style::mix(
+            tokens.colors.background,
+            tokens.colors.surface,
+            0.55,
+        ));
+        let thumb_color = token_color(style::mix(
+            tokens.colors.background,
+            tokens.colors.text_muted,
+            0.52,
+        ));
+        fill_rounded_rect(
+            frame,
+            Rectangle {
+                x: track_x,
+                y: 4.0,
+                width: 4.0,
+                height: size.height - 8.0,
+            },
+            2.0,
+            track_color,
         );
         let thumb_h = ((size.height / total_height) * (size.height - 8.0)).max(24.0);
         let max_scroll = (total_height - size.height).max(1.0);
         let thumb_y = 4.0 + (app.scroll_offset / max_scroll) * (size.height - 8.0 - thumb_h);
-        frame.fill_rectangle(
-            Point::new(track_x, thumb_y),
-            Size::new(4.0, thumb_h),
-            accent,
+        fill_rounded_rect(
+            frame,
+            Rectangle {
+                x: track_x,
+                y: thumb_y,
+                width: 4.0,
+                height: thumb_h,
+            },
+            2.0,
+            thumb_color,
         );
     }
     let _ = mouse::Interaction::default();
@@ -376,38 +554,48 @@ fn toolbar_button<'a>(
     let tokens_clone = tokens.clone();
     button(text(label).size(tokens.typography.font_size_body))
         .on_press(message)
-        .padding([tokens.spacing.xs, tokens.spacing.small])
-        .style(move |_, status| {
-            if active {
-                style::primary_button(&tokens_clone, status)
-            } else {
-                style::secondary_button(&tokens_clone, status)
-            }
-        })
+        .padding([6.0, 9.0])
+        .style(move |_, status| flat_button(&tokens_clone, active, status))
+        .into()
+}
+
+fn toolbar_glyph_button<'a>(
+    tokens: &'a FoxyTheme,
+    label: &'static str,
+    message: Message,
+    active: bool,
+) -> Element<'a, Message> {
+    let tokens_clone = tokens.clone();
+    button(text(label).size(tokens.typography.font_size_large))
+        .on_press(message)
+        .padding([4.0, 9.0])
+        .style(move |_, status| flat_button(&tokens_clone, active, status))
         .into()
 }
 
 fn sidebar_entry<'a>(
     tokens: &'a FoxyTheme,
-    place_idx: Option<usize>,
+    icon: IconKind,
     label: String,
     active: bool,
     message: Message,
     target: DropTarget,
 ) -> Element<'a, Message> {
     let tokens_clone = tokens.clone();
-    let button = button(text(label).size(tokens.typography.font_size_body))
+    let content = row![
+        image_widget(icon_handle(icon, None))
+            .width(Length::Fixed(18.0))
+            .height(Length::Fixed(18.0)),
+        text(label).size(tokens.typography.font_size_body),
+    ]
+    .spacing(tokens.spacing.medium)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+    let button = button(content)
         .on_press(message)
-        .padding([tokens.spacing.xs, tokens.spacing.small])
+        .padding([5.0, 8.0])
         .width(Length::Fill)
-        .style(move |_, status| {
-            if active {
-                style::primary_button(&tokens_clone, status)
-            } else {
-                style::secondary_button(&tokens_clone, status)
-            }
-        });
-    let _ = place_idx;
+        .style(move |_, status| flat_button(&tokens_clone, active, status));
     mouse_area(container(button).width(Length::Fill))
         .on_enter(Message::SidebarHover(Some(target.clone())))
         .on_exit(Message::SidebarHover(None))
@@ -421,31 +609,25 @@ fn dialog_card<'a>(
     children: Vec<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let tokens = &app.tokens;
-    let strings = app.strings;
     let card_tokens = tokens.clone();
     let title_tokens = tokens.clone();
     let mut items: Vec<Element<'a, Message>> = Vec::new();
     items.push(
         text(title)
             .size(tokens.typography.font_size_large)
-            .style(move |_| style::colored_text_style(title_tokens.colors.primary))
+            .style(move |_| style::text_style(&title_tokens))
             .into(),
     );
     items.extend(children);
-    let cancel_tokens = tokens.clone();
-    if matches!(&app.modal, Some(Modal::Rename { .. })) || app.modal.is_some() {
-        let _ = cancel_tokens;
-    }
-    let _ = strings;
     container(
         container(
             column(items)
-                .spacing(tokens.spacing.small)
+                .spacing(tokens.spacing.medium)
                 .width(Length::Fill),
         )
-        .padding(tokens.spacing.large)
+        .padding(tokens.spacing.xl)
         .width(Length::Fixed(460.0))
-        .style(move |_| style::surface(&card_tokens)),
+        .style(move |_| dialog_container(&card_tokens)),
     )
     .width(Length::Fill)
     .height(Length::Fill)
@@ -463,15 +645,47 @@ fn action_button<'a>(
     let tokens_clone = tokens.clone();
     button(text(label).size(tokens.typography.font_size_body))
         .on_press(message)
-        .padding([tokens.spacing.xs, tokens.spacing.small])
+        .padding([6.0, 12.0])
         .style(move |_, status| {
             if primary {
-                style::primary_button(&tokens_clone, status)
+                primary_button(&tokens_clone, status)
             } else {
-                style::secondary_button(&tokens_clone, status)
+                subtle_button(&tokens_clone, status)
             }
         })
         .into()
+}
+
+fn toggle_button<'a>(
+    tokens: &'a FoxyTheme,
+    label: &'static str,
+    message: Message,
+    active: bool,
+) -> Element<'a, Message> {
+    let tokens_clone = tokens.clone();
+    button(text(label).size(tokens.typography.font_size_body))
+        .on_press(message)
+        .padding([6.0, 12.0])
+        .style(move |_, status| flat_button(&tokens_clone, active, status))
+        .into()
+}
+
+fn menu_action_button<'a>(
+    tokens: &'a FoxyTheme,
+    label: &'static str,
+    message: Message,
+) -> Element<'a, Message> {
+    let tokens_clone = tokens.clone();
+    button(
+        container(text(label).size(tokens.typography.font_size_body))
+            .width(Length::Fill)
+            .align_x(Alignment::Start),
+    )
+    .on_press(message)
+    .padding([6.0, 10.0])
+    .width(Length::Fill)
+    .style(move |_, status| flat_button(&tokens_clone, false, status))
+    .into()
 }
 
 fn action_label(strings: &crate::locale::FilesStrings, action: &ContextAction) -> &'static str {
@@ -534,8 +748,8 @@ fn conflict_overlay<'a>(app: &'a FilesApp, conflict: &'a ConflictState) -> Eleme
                 crate::fs_ops::ConflictChoice::Replace,
             )),
         )
-        .padding([tokens.spacing.xs, tokens.spacing.small])
-        .style(move |_, status| style::secondary_button(&replace_tokens, status));
+        .padding([6.0, 12.0])
+        .style(move |_, status| subtle_button(&replace_tokens, status));
     choices.push(replace_button.into());
     choices.push(action_button(
         tokens,
@@ -555,11 +769,11 @@ fn conflict_overlay<'a>(app: &'a FilesApp, conflict: &'a ConflictState) -> Eleme
         strings.apply_to_all,
         if conflict.apply_all { "on" } else { "off" }
     );
-    children.push(action_button(
+    children.push(toggle_button(
         tokens,
         Box::leak(apply_label.into_boxed_str()),
         Message::ConflictToggleApplyAll,
-        false,
+        conflict.apply_all,
     ));
     children.push(action_button(
         tokens,
@@ -619,9 +833,9 @@ fn modal_overlay<'a>(app: &'a FilesApp, modal: &'a Modal) -> Element<'a, Message
                     .id(app.modal_input_id.clone())
                     .on_input(Message::RenameInput)
                     .on_submit(Message::RenameSubmit)
-                    .padding(tokens.spacing.small)
+                    .padding([6.0, 8.0])
                     .width(Length::Fill)
-                    .style(move |_, status| style::text_input(&input_tokens, status))
+                    .style(move |_, status| field_input(&input_tokens, status))
                     .into(),
             );
             if let Some(error) = error {
@@ -676,57 +890,55 @@ fn modal_overlay<'a>(app: &'a FilesApp, modal: &'a Modal) -> Element<'a, Message
             };
             let actions = context_actions(&target);
             let mut children: Vec<Element<'a, Message>> = Vec::new();
-            children.push(action_button(
-                tokens,
-                strings.cancel,
-                Message::ContextClose,
-                false,
-            ));
             for action in actions {
-                children.push(action_button(
+                children.push(menu_action_button(
                     tokens,
                     action_label(&strings, &action),
                     Message::ContextAction(action),
-                    false,
                 ));
             }
+            children.push(menu_action_button(
+                tokens,
+                strings.cancel,
+                Message::ContextClose,
+            ));
             dialog_card(app, strings.open.to_owned(), children)
         }
         Modal::Sort => {
-            let mut children: Vec<Element<'a, Message>> = vec![
+            let children: Vec<Element<'a, Message>> = vec![
                 row![
-                    action_button(
+                    toggle_button(
                         tokens,
                         strings.sort_name,
                         Message::SortSelect(crate::fs_ops::SortField::Name),
                         app.settings.sort_field == crate::fs_ops::SortField::Name
                     ),
-                    action_button(
+                    toggle_button(
                         tokens,
                         strings.sort_size,
                         Message::SortSelect(crate::fs_ops::SortField::Size),
                         app.settings.sort_field == crate::fs_ops::SortField::Size
                     )
                 ]
-                .spacing(tokens.spacing.xs)
+                .spacing(tokens.spacing.small)
                 .into(),
                 row![
-                    action_button(
+                    toggle_button(
                         tokens,
                         strings.sort_modified,
                         Message::SortSelect(crate::fs_ops::SortField::Modified),
                         app.settings.sort_field == crate::fs_ops::SortField::Modified
                     ),
-                    action_button(
+                    toggle_button(
                         tokens,
                         strings.sort_type,
                         Message::SortSelect(crate::fs_ops::SortField::Type),
                         app.settings.sort_field == crate::fs_ops::SortField::Type
                     )
                 ]
-                .spacing(tokens.spacing.xs)
+                .spacing(tokens.spacing.small)
                 .into(),
-                action_button(
+                toggle_button(
                     tokens,
                     if app.settings.descending {
                         strings.sort_descending
@@ -734,9 +946,9 @@ fn modal_overlay<'a>(app: &'a FilesApp, modal: &'a Modal) -> Element<'a, Message
                         strings.sort_ascending
                     },
                     Message::ToggleOrder,
-                    false,
+                    app.settings.descending,
                 ),
-                action_button(
+                toggle_button(
                     tokens,
                     strings.folders_first,
                     Message::ToggleFoldersFirst,
@@ -744,7 +956,6 @@ fn modal_overlay<'a>(app: &'a FilesApp, modal: &'a Modal) -> Element<'a, Message
                 ),
                 action_button(tokens, strings.confirm, Message::SortDone, true),
             ];
-            children.retain(|_| true);
             dialog_card(app, strings.sort.to_owned(), children)
         }
     }
@@ -753,30 +964,24 @@ fn modal_overlay<'a>(app: &'a FilesApp, modal: &'a Modal) -> Element<'a, Message
 pub(crate) fn view_files(app: &FilesApp) -> Element<'_, Message> {
     let tokens = &app.tokens;
     let strings = app.strings;
-    let gap = tokens.spacing.small;
     let body = tokens.typography.font_size_body;
     let small = tokens.typography.font_size_small;
 
     // Toolbar.
     let mut toolbar_items: Vec<Element<'_, Message>> = Vec::new();
-    toolbar_items.push(toolbar_button(
+    toolbar_items.push(toolbar_glyph_button(
         tokens,
-        "\u{2190}".to_owned(),
+        "\u{2190}",
         Message::Back,
         false,
     ));
-    toolbar_items.push(toolbar_button(
+    toolbar_items.push(toolbar_glyph_button(
         tokens,
-        "\u{2192}".to_owned(),
+        "\u{2192}",
         Message::Forward,
         false,
     ));
-    toolbar_items.push(toolbar_button(
-        tokens,
-        "\u{2191}".to_owned(),
-        Message::Up,
-        false,
-    ));
+    toolbar_items.push(toolbar_glyph_button(tokens, "\u{2191}", Message::Up, false));
     if app.location_editing {
         let input_tokens = tokens.clone();
         toolbar_items.push(
@@ -784,14 +989,16 @@ pub(crate) fn view_files(app: &FilesApp) -> Element<'_, Message> {
                 .id(app.location_input_id.clone())
                 .on_input(Message::LocationInput)
                 .on_submit(Message::LocationSubmit)
-                .padding(tokens.spacing.small)
+                .padding([6.0, 8.0])
                 .width(Length::Fill)
-                .style(move |_, status| style::text_input(&input_tokens, status))
+                .style(move |_, status| field_input(&input_tokens, status))
                 .into(),
         );
     } else {
         let crumb_scroll: Element<'_, Message> = match &app.location {
-            crate::model::Location::Trash => text(strings.trash).size(body).into(),
+            crate::model::Location::Trash => container(text(strings.trash).size(body))
+                .padding([6.0, 9.0])
+                .into(),
             crate::model::Location::Directory(path) => {
                 let mut crumbs: Vec<Element<'_, Message>> = Vec::new();
                 for (label, target) in crate::model::crumb_segments(path) {
@@ -808,6 +1015,15 @@ pub(crate) fn view_files(app: &FilesApp) -> Element<'_, Message> {
                     } else {
                         target
                     };
+                    if !crumbs.is_empty() {
+                        let sep_tokens = tokens.clone();
+                        crumbs.push(
+                            text("\u{203a}")
+                                .size(body)
+                                .style(move |_| style::muted_text_style(&sep_tokens))
+                                .into(),
+                        );
+                    }
                     crumbs.push(toolbar_button(
                         tokens,
                         shown,
@@ -815,7 +1031,7 @@ pub(crate) fn view_files(app: &FilesApp) -> Element<'_, Message> {
                         false,
                     ));
                 }
-                scrollable(row(crumbs).spacing(2.0).align_y(Alignment::Center))
+                scrollable(row(crumbs).spacing(1.0).align_y(Alignment::Center))
                     .horizontal()
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -825,7 +1041,7 @@ pub(crate) fn view_files(app: &FilesApp) -> Element<'_, Message> {
         toolbar_items.push(
             container(crumb_scroll)
                 .width(Length::Fill)
-                .padding(2.0)
+                .padding(0.0)
                 .into(),
         );
     }
@@ -836,9 +1052,9 @@ pub(crate) fn view_files(app: &FilesApp) -> Element<'_, Message> {
                 .id(app.search_input_id.clone())
                 .on_input(Message::SearchInput)
                 .on_submit(Message::SearchSubmit)
-                .padding(tokens.spacing.xs)
+                .padding([5.0, 8.0])
                 .width(Length::Fixed(190.0))
-                .style(move |_, status| style::text_input(&input_tokens, status))
+                .style(move |_, status| field_input(&input_tokens, status))
                 .into(),
         );
     }
@@ -864,28 +1080,28 @@ pub(crate) fn view_files(app: &FilesApp) -> Element<'_, Message> {
         tokens,
         strings.sort.to_owned(),
         Message::SortMenu,
-        false,
+        matches!(app.modal, Some(Modal::Sort)),
     ));
     let toolbar_tokens = tokens.clone();
     let toolbar = container(
         row(toolbar_items)
-            .spacing(tokens.spacing.xs)
+            .spacing(tokens.spacing.small)
             .align_y(Alignment::Center)
             .width(Length::Fill),
     )
     .width(Length::Fill)
     .height(Length::Fixed(toolbar_height(tokens)))
-    .padding([tokens.spacing.xs, tokens.spacing.small])
-    .style(move |_| style::surface(&toolbar_tokens));
+    .padding([0.0, 8.0])
+    .style(move |_| chrome_container(&toolbar_tokens));
 
     // Sidebar.
     let mut sidebar_items: Vec<Element<'_, Message>> = Vec::new();
-    for (index, place) in app.sidebar_places.iter().enumerate() {
+    for place in &app.sidebar_places {
         let active =
             matches!(&app.location, crate::model::Location::Directory(path) if path == &place.path);
         sidebar_items.push(sidebar_entry(
             tokens,
-            Some(index),
+            IconKind::Folder,
             place.label.clone(),
             active,
             Message::SidebarNavigate(place.path.clone()),
@@ -895,7 +1111,7 @@ pub(crate) fn view_files(app: &FilesApp) -> Element<'_, Message> {
     let trash_active = app.location.is_trash();
     sidebar_items.push(sidebar_entry(
         tokens,
-        None,
+        IconKind::Trash,
         strings.trash.to_owned(),
         trash_active,
         Message::SidebarTrash,
@@ -905,15 +1121,15 @@ pub(crate) fn view_files(app: &FilesApp) -> Element<'_, Message> {
     let sidebar = container(
         scrollable(
             column(sidebar_items)
-                .spacing(tokens.spacing.xs)
+                .spacing(tokens.spacing.small)
                 .width(Length::Fill),
         )
         .height(Length::Fill),
     )
     .width(Length::Fixed(sidebar_width(tokens)))
     .height(Length::Fill)
-    .padding(tokens.spacing.small)
-    .style(move |_| style::surface(&sidebar_tokens));
+    .padding(tokens.spacing.medium)
+    .style(move |_| chrome_container(&sidebar_tokens));
 
     // Content canvas.
     let content_canvas = crate::app::app_canvas(app);
@@ -943,8 +1159,8 @@ pub(crate) fn view_files(app: &FilesApp) -> Element<'_, Message> {
     )
     .width(Length::Fill)
     .height(Length::Fixed(status_height(tokens)))
-    .padding([2.0, gap])
-    .style(move |_| style::surface(tokens));
+    .padding([4.0, 12.0])
+    .style(move |_| chrome_container(tokens));
 
     let mut main_items: Vec<Element<'_, Message>> = vec![toolbar.into()];
     if let Some((message, error)) = &app.banner {
@@ -966,29 +1182,25 @@ pub(crate) fn view_files(app: &FilesApp) -> Element<'_, Message> {
                     .width(Length::Fill),
                 button(text("\u{00d7}").size(body))
                     .on_press(Message::DismissBanner)
-                    .padding(2.0)
+                    .padding([2.0, 6.0])
                     .style({
                         let t = tokens.clone();
-                        move |_, s| style::secondary_button(&t, s)
+                        move |_, s| flat_button(&t, false, s)
                     })
             ]
             .width(Length::Fill)
             .align_y(Alignment::Center),
         )
         .width(Length::Fill)
-        .padding([tokens.spacing.xs, gap])
-        .style(move |_| iced::widget::container::Style {
-            background: Some(iced::Background::Color(token_color(style::mix(
-                banner_tokens.colors.background,
-                banner_tokens.colors.error,
-                0.12,
+        .padding([6.0, 12.0])
+        .style(move |_| foxycat_ui::iced::widget::container::Style {
+            background: Some(Background::Color(token_color(style::mix(
+                banner_tokens.colors.surface,
+                color,
+                0.16,
             )))),
             text_color: Some(token_color(banner_tokens.colors.text)),
-            border: iced::Border {
-                color: token_color(color),
-                width: 1.0,
-                radius: banner_tokens.radii.small.into(),
-            },
+            border: flat_border(0.0),
             ..Default::default()
         });
         main_items.push(banner.into());
