@@ -329,7 +329,9 @@ fn draw_content(app: &FilesApp, frame: &mut canvas::Frame, size: Size) {
         let cut = app.is_cut(&entry.path);
         let hovered = app.drag.as_ref().is_some_and(|d| {
             d.started && matches!(&d.hover, DropTarget::Folder(path) if path == &entry.path)
-        });
+        }) || app.external_drop.as_ref().is_some_and(
+            |hover| matches!(&hover.target, DropTarget::Folder(path) if path == &entry.path),
+        );
         let cell = Rectangle {
             x: rect.x + 2.0,
             y: rect.y + 2.0,
@@ -632,10 +634,12 @@ fn sidebar_entry<'a>(
     icon: IconKind,
     label: String,
     active: bool,
+    highlighted: bool,
     message: Message,
     target: DropTarget,
 ) -> Element<'a, Message> {
     let tokens_clone = tokens.clone();
+    let highlight_tokens = tokens.clone();
     let content = row![
         image_widget(icon_handle(icon, None))
             .width(Length::Fixed(18.0))
@@ -650,7 +654,22 @@ fn sidebar_entry<'a>(
         .padding([5.0, 8.0])
         .width(Length::Fill)
         .style(move |_, status| flat_button(&tokens_clone, active, status));
-    mouse_area(container(button).width(Length::Fill))
+    let highlight = container(button).width(Length::Fill).style(move |_| {
+        if highlighted {
+            foxycat_ui::iced::widget::container::Style {
+                background: Some(Background::Color(token_color(style::mix(
+                    highlight_tokens.colors.surface,
+                    highlight_tokens.colors.secondary,
+                    0.38,
+                )))),
+                border: flat_border(highlight_tokens.radii.small),
+                ..Default::default()
+            }
+        } else {
+            foxycat_ui::iced::widget::container::Style::default()
+        }
+    });
+    mouse_area(highlight)
         .on_enter(Message::SidebarHover(Some(target.clone())))
         .on_exit(Message::SidebarHover(None))
         .on_release(Message::SidebarDrop(target))
@@ -1169,21 +1188,32 @@ pub(crate) fn view_files(app: &FilesApp) -> Element<'_, Message> {
     for place in &app.sidebar_places {
         let active =
             matches!(&app.location, crate::model::Location::Directory(path) if path == &place.path);
+        let highlighted = app.drag.as_ref().is_some_and(|drag| {
+            drag.started && matches!(&drag.hover, DropTarget::Sidebar(path) if path == &place.path)
+        }) || app.external_drop.as_ref().is_some_and(
+            |hover| matches!(&hover.target, DropTarget::Sidebar(path) if path == &place.path),
+        );
         sidebar_items.push(sidebar_entry(
             tokens,
             IconKind::Folder,
             place.label.clone(),
             active,
+            highlighted,
             Message::SidebarNavigate(place.path.clone()),
             DropTarget::Sidebar(place.path.clone()),
         ));
     }
     let trash_active = app.location.is_trash();
+    let trash_highlighted = app
+        .drag
+        .as_ref()
+        .is_some_and(|drag| drag.started && matches!(&drag.hover, DropTarget::Trash));
     sidebar_items.push(sidebar_entry(
         tokens,
         IconKind::Trash,
         strings.trash.to_owned(),
         trash_active,
+        trash_highlighted,
         Message::SidebarTrash,
         DropTarget::Trash,
     ));

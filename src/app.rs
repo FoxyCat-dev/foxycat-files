@@ -1,5 +1,5 @@
 //! File manager application state, async workers, dialogs, shortcuts, and UI
-//! (`SPEC-FILES-001` FR-FILES-001..019).
+//! (`SPEC-FILES-001` FR-FILES-001..020).
 
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use foxycat_ui::dnd::{DndClient, DndEvent};
 use foxycat_ui::iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use foxycat_ui::iced::futures::{StreamExt, stream::BoxStream};
 use foxycat_ui::iced::keyboard::{Event as KeyboardEvent, Key, Modifiers, key::Named};
@@ -27,10 +28,9 @@ use crate::config::load_files_config;
 use crate::fs_ops::{
     ConflictChoice, ConflictRequest, ConflictResolution, Entry, EntryKind, OpContext, Operation,
     OperationSummary, ProgressUpdate, SearchHit, SearchSummary, SortField, entry_from_search_hit,
-    expand_tilde, external_drag_uri_list, external_drop_paths_for_actions, home_directory,
-    is_symlink_dir, list_directory, list_trash, rename_path, resolve_initial_directory,
-    run_operation, search_directory, sort_entries, unique_child_name, validate_name, xdg_data_home,
-    xdg_user_dirs,
+    expand_tilde, external_drag_uri_list, home_directory, is_symlink_dir, list_directory,
+    list_trash, rename_path, resolve_initial_directory, run_operation, search_directory,
+    sort_entries, unique_child_name, validate_name, xdg_data_home, xdg_user_dirs,
 };
 use crate::locale::{FilesStrings, Locale};
 use crate::mime::default_data_dirs;
@@ -168,12 +168,18 @@ pub(crate) enum Message {
     WindowResized(window::Id, Size),
     WindowCloseRequested(window::Id),
     WindowClosed(window::Id),
+    CursorLeft,
+    CursorMoved {
+        x: f32,
+        y: f32,
+    },
     KeyPressed {
         window: window::Id,
         key: Key,
         modifiers: Modifiers,
     },
     Worker(WorkerMsg),
+    Dnd(DndEvent),
     Back,
     Forward,
     Up,
@@ -266,8 +272,19 @@ fn raw_event_filter(
                 modifiers,
             })
         }
+        IcedEvent::Mouse(MouseEvent::CursorLeft) => Some(Message::CursorLeft),
+        IcedEvent::Mouse(MouseEvent::CursorMoved { position }) => Some(Message::CursorMoved {
+            x: position.x,
+            y: position.y,
+        }),
         _ => None,
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ExternalDropHover {
+    pub pointer: (f32, f32),
+    pub target: DropTarget,
 }
 
 pub struct FilesApp {
@@ -299,8 +316,11 @@ pub struct FilesApp {
     pub(crate) search_cancel: Option<Arc<AtomicBool>>,
     pub(crate) scroll_offset: f32,
     pub(crate) content_size: Size,
+    pub(crate) window_size: Size,
     pub(crate) drag: Option<InAppDrag>,
+    pub(crate) external_drop: Option<ExternalDropHover>,
     pub(crate) collapse_on_release: Option<usize>,
+    pub(crate) dnd: DndClient,
     pub(crate) modifiers: Modifiers,
     pub(crate) modal_input_id: iced::widget::Id,
     pub(crate) location_input_id: iced::widget::Id,
@@ -340,6 +360,7 @@ pub fn run_files(locale: Locale, initial_arg: Option<String>) -> Result<(), Stri
     let (worker_tx, worker_rx) = iced::futures::channel::mpsc::unbounded();
     let worker_slot = ChannelSlot::new(worker_rx);
     let (shell_broadcast, _shell_events) = channel();
+    let dnd = DndClient::new();
     let window_id = window::Id::unique();
     let initial_size = Size::new(1000.0, 540.0);
     let boot = move || {
@@ -380,8 +401,11 @@ pub fn run_files(locale: Locale, initial_arg: Option<String>) -> Result<(), Stri
             search_cancel: None,
             scroll_offset: 0.0,
             content_size: Size::new(880.0, 600.0),
+            window_size: initial_size,
             drag: None,
+            external_drop: None,
             collapse_on_release: None,
+            dnd: dnd.clone(),
             modifiers: Modifiers::NONE,
             modal_input_id: iced::widget::Id::unique(),
             location_input_id: iced::widget::Id::unique(),
@@ -491,6 +515,7 @@ impl FilesApp {
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
             Subscription::run_with(self.worker_slot.clone(), worker_stream),
+            self.dnd.subscription().map(Message::Dnd),
             iced::window::resize_events().map(|(w, s)| Message::WindowResized(w, s)),
             iced::window::close_requests().map(Message::WindowCloseRequested),
             iced::window::close_events().map(Message::WindowClosed),
@@ -503,6 +528,7 @@ impl FilesApp {
             Message::NewBaseWindow { .. } => Task::none(),
             Message::WindowResized(window, size) => {
                 if self.window.is_none_or(|id| id == window) {
+                    self.window_size = size;
                     self.content_size = Size::new(
                         (size.width - sidebar_width(&self.tokens) - 2.0).max(120.0),
                         (size.height
@@ -541,6 +567,42 @@ impl FilesApp {
                 Task::none()
             }
             Message::Worker(message) => self.handle_worker(message),
+            Message::CursorLeft => {
+                if let Some(drag) = self.drag.take()
+                    && drag.started
+                {
+                    self.begin_external_drag(&drag.sources);
+                }
+                Task::none()
+            }
+            Message::CursorMoved { x, y } => {
+                let origin_x = sidebar_width(&self.tokens);
+                let origin_y = toolbar_height(&self.tokens) + self.banner_height();
+                if let Some(drag) = &mut self.drag
+                    && !drag.started
+                {
+                    let dx = x - (drag.press_pos.0 + origin_x);
+                    let dy = y - (drag.press_pos.1 + origin_y);
+                    if dx * dx + dy * dy >= crate::model::DRAG_THRESHOLD.powi(2) {
+                        drag.started = true;
+                    }
+                }
+                let outside = x < 0.0
+                    || y < 0.0
+                    || x >= self.window_size.width
+                    || y >= self.window_size.height;
+                if outside
+                    && self.drag.as_ref().is_some_and(|drag| drag.started)
+                    && let Some(drag) = self.drag.take()
+                {
+                    self.begin_external_drag(&drag.sources);
+                }
+                Task::none()
+            }
+            Message::Dnd(event) => {
+                self.handle_dnd_event(event);
+                Task::none()
+            }
             Message::Back => self.go_back(),
             Message::Forward => self.go_forward(),
             Message::Up => self.go_up(),
@@ -1862,7 +1924,7 @@ impl FilesApp {
             return Task::none();
         };
         let Some(destination) = drag_drop_destination(&target, &destination) else {
-            self.banner = Some((format!("{}: invalid drop target", self.strings.error), true));
+            self.banner = Some((self.strings.invalid_drop_target.to_owned(), true));
             return Task::none();
         };
         match destination {
@@ -1900,6 +1962,148 @@ impl FilesApp {
         Task::none()
     }
 
+    fn banner_height(&self) -> f32 {
+        if self.banner.is_some() {
+            self.tokens.typography.font_size_small + self.tokens.spacing.large
+        } else {
+            0.0
+        }
+    }
+
+    /// Resolves the drop target under surface-local window coordinates.
+    /// Toolbar, banner and status bar rows are not drop targets.
+    pub(crate) fn drop_target_at(&self, pointer: (f32, f32)) -> DropTarget {
+        let (px, py) = pointer;
+        let tokens = &self.tokens;
+        let body_top = toolbar_height(tokens) + self.banner_height();
+        let body_bottom = self.window_size.height - status_height(tokens);
+        if py < body_top || py >= body_bottom {
+            return DropTarget::None;
+        }
+        let sidebar_w = sidebar_width(tokens);
+        if px < sidebar_w {
+            let side_padding = tokens.spacing.medium;
+            let row_height = 18.0 + 10.0;
+            let row_pitch = row_height + tokens.spacing.small;
+            if px < side_padding || px > sidebar_w - side_padding {
+                return DropTarget::None;
+            }
+            let offset = py - body_top - side_padding;
+            if offset < 0.0 {
+                return DropTarget::None;
+            }
+            let row = (offset / row_pitch).floor() as usize;
+            if offset - row as f32 * row_pitch > row_height {
+                return DropTarget::None;
+            }
+            return match self.sidebar_places.get(row) {
+                Some(place) => DropTarget::Sidebar(place.path.clone()),
+                None if row == self.sidebar_places.len() => DropTarget::Trash,
+                None => DropTarget::None,
+            };
+        }
+        let local_x = px - sidebar_w;
+        let content_width = (self.window_size.width - sidebar_w).max(1.0);
+        let content_height = (body_bottom - body_top).max(0.0);
+        let metrics = ViewMetrics::for_view(self.settings.view, content_width, content_height);
+        let hovered_folder = metrics
+            .index_at(
+                local_x - 8.0,
+                py - body_top,
+                self.items().len(),
+                self.scroll_offset,
+            )
+            .and_then(|index| self.items().get(index))
+            .and_then(folder_drop_target)
+            .map(DropTarget::Folder);
+        if let Some(folder) = hovered_folder {
+            return folder;
+        }
+        match &self.location {
+            Location::Directory(path) => DropTarget::Folder(path.clone()),
+            Location::Trash => DropTarget::Trash,
+        }
+    }
+
+    fn begin_external_drag(&mut self, sources: &[PathBuf]) {
+        debug!(count = sources.len(), "starting external drag");
+        match external_drag_uri_list(sources) {
+            Ok(payload) => {
+                if let Err(error) = self.dnd.start_drag(payload) {
+                    debug!(%error, "failed to start external drag");
+                    self.banner = Some((format!("{}: {error}", self.strings.error), true));
+                }
+            }
+            Err(error) => {
+                self.banner = Some((format!("{}: {error}", self.strings.error), true));
+            }
+        }
+    }
+
+    fn handle_dnd_event(&mut self, event: DndEvent) {
+        match event {
+            DndEvent::Enter {
+                x,
+                y,
+                accepted,
+                has_uri_list,
+                actions,
+            } => {
+                if !accepted {
+                    self.external_drop = None;
+                    let message = if !has_uri_list {
+                        self.strings.unsupported_uri
+                    } else if !actions.contains("copy") && actions.contains("move") {
+                        self.strings.external_drop_move_rejected
+                    } else {
+                        self.strings.invalid_drop_target
+                    };
+                    debug!(
+                        has_uri_list,
+                        actions = %actions,
+                        reason = message,
+                        "rejected external drag enter"
+                    );
+                    self.banner = Some((message.to_owned(), true));
+                    return;
+                }
+                self.external_drop = Some(ExternalDropHover {
+                    pointer: (x, y),
+                    target: self.drop_target_at((x, y)),
+                });
+            }
+            DndEvent::Motion { x, y } => {
+                if self.external_drop.is_some() {
+                    let target = self.drop_target_at((x, y));
+                    if let Some(hover) = &mut self.external_drop {
+                        hover.pointer = (x, y);
+                        hover.target = target;
+                    }
+                }
+            }
+            DndEvent::Leave => {
+                self.external_drop = None;
+            }
+            DndEvent::Drop {
+                x,
+                y,
+                payload,
+                actions,
+            } => {
+                self.external_drop = None;
+                let target = self.drop_target_at((x, y));
+                if let Err(error) = self.handle_external_drop_at(&payload, &actions, &target) {
+                    debug!(?target, %error, "rejected external drop");
+                    self.banner = Some((error, true));
+                }
+            }
+            DndEvent::SourceTarget { .. } | DndEvent::SourceFinished { .. } => {}
+            DndEvent::Error(error) => {
+                self.banner = Some((format!("{}: {error}", self.strings.error), true));
+            }
+        }
+    }
+
     /// Handles a `text/uri-list` drop payload using the operation engine.
     pub fn handle_external_drop(
         &mut self,
@@ -1907,11 +2111,39 @@ impl FilesApp {
         actions: &str,
         target_is_trash: bool,
     ) -> Result<Vec<PathBuf>, String> {
-        let paths = external_drop_paths_for_actions(payload, actions, target_is_trash)?;
-        let destination = self
-            .current_dir()
-            .map(Path::to_path_buf)
-            .ok_or_else(|| self.strings.trash_not_drop_target.to_owned())?;
+        if target_is_trash {
+            return Err(self.strings.trash_not_drop_target.to_owned());
+        }
+        let target = match &self.location {
+            Location::Directory(path) => DropTarget::Folder(path.clone()),
+            Location::Trash => DropTarget::Trash,
+        };
+        self.handle_external_drop_at(payload, actions, &target)
+    }
+
+    /// Handles an external drop into the resolved hovered folder or sidebar
+    /// place, copying through the operation engine and reporting diagnostics.
+    pub fn handle_external_drop_at(
+        &mut self,
+        payload: &str,
+        actions: &str,
+        target: &DropTarget,
+    ) -> Result<Vec<PathBuf>, String> {
+        let destination = match target {
+            DropTarget::Trash => return Err(self.strings.trash_not_drop_target.to_owned()),
+            DropTarget::None => return Err(self.strings.invalid_drop_target.to_owned()),
+            DropTarget::Folder(path) | DropTarget::Sidebar(path) => path.clone(),
+        };
+        if !actions.contains("copy") && actions.contains("move") {
+            return Err(self.strings.external_drop_move_rejected.to_owned());
+        }
+        let (paths, errors) = crate::fs_ops::external_drop_paths(payload);
+        if paths.is_empty() {
+            return Err(self.strings.unsupported_uri.to_owned());
+        }
+        if !errors.is_empty() {
+            self.banner = Some((self.strings.unsupported_uri.to_owned(), true));
+        }
         self.start_operation(
             Operation::Copy {
                 sources: paths.clone(),
@@ -2058,8 +2290,11 @@ mod tests {
             search_cancel: None,
             scroll_offset: 0.0,
             content_size: Size::new(880.0, 600.0),
+            window_size: Size::new(1000.0, 540.0),
             drag: None,
+            external_drop: None,
             collapse_on_release: None,
+            dnd: DndClient::new(),
             modifiers: Modifiers::NONE,
             modal_input_id: iced::widget::Id::unique(),
             location_input_id: iced::widget::Id::unique(),
@@ -2255,5 +2490,255 @@ mod tests {
         });
         assert!(app.drag.is_none());
         let _ = app.update(Message::ConflictChoice(ConflictChoice::Cancel));
+    }
+
+    fn wait_for_file(path: &Path) {
+        for _ in 0..200 {
+            if path.exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("expected file to appear: {}", path.display());
+    }
+
+    /// REQ: FR-FILES-020 — external drop targets resolve to hovered folder
+    /// cells, sidebar places, Trash, or the current directory on empty content.
+    #[test]
+    fn external_drop_target_resolution_and_feedback() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let dest = root.join("dest");
+        let side = dir.path().join("side");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&side).unwrap();
+        std::fs::write(root.join("src.txt"), "payload").unwrap();
+        let mut app = temp_app(&root);
+        app.sidebar_places = vec![SidebarPlace {
+            key: "HOME".into(),
+            label: "Home".into(),
+            path: side.clone(),
+        }];
+        app.window_size = Size::new(1000.0, 540.0);
+        app.content_size = Size::new(808.0, 470.0);
+        app.settings.view = ViewMode::Grid;
+        app.entries = list_directory(&root, false, &default_data_dirs()).unwrap();
+        let dest_index = app
+            .entries
+            .iter()
+            .position(|entry| entry.name == "dest")
+            .unwrap();
+        let metrics = ViewMetrics::for_view(
+            app.settings.view,
+            app.window_size.width - sidebar_width(&app.tokens),
+            app.window_size.height - toolbar_height(&app.tokens) - status_height(&app.tokens),
+        );
+        let (cell_x, cell_y, cell_w, cell_h) =
+            metrics.item_rect(dest_index, app.scroll_offset, app.content_size.height);
+        let folder_point = (
+            sidebar_width(&app.tokens) + cell_x + cell_w / 2.0,
+            toolbar_height(&app.tokens) + cell_y + cell_h / 2.0,
+        );
+        assert_eq!(
+            app.drop_target_at(folder_point),
+            DropTarget::Folder(dest.clone())
+        );
+        let body_top = toolbar_height(&app.tokens);
+        let sidebar_x = sidebar_width(&app.tokens) / 2.0;
+        assert_eq!(
+            app.drop_target_at((sidebar_x, body_top + 8.0 + 14.0)),
+            DropTarget::Sidebar(side.clone())
+        );
+        assert_eq!(
+            app.drop_target_at((sidebar_x, body_top + 8.0 + 32.0 + 14.0)),
+            DropTarget::Trash
+        );
+        let empty_point = (
+            app.window_size.width - 20.0,
+            app.window_size.height - status_height(&app.tokens) - 20.0,
+        );
+        assert_eq!(
+            app.drop_target_at(empty_point),
+            DropTarget::Folder(root.clone())
+        );
+        assert_eq!(app.drop_target_at((400.0, 10.0)), DropTarget::None);
+        assert_eq!(
+            app.drop_target_at((400.0, app.window_size.height - 10.0)),
+            DropTarget::None
+        );
+
+        // Rejected drag enter feedback.
+        let _ = app.update(Message::Dnd(DndEvent::Enter {
+            x: folder_point.0,
+            y: folder_point.1,
+            accepted: false,
+            has_uri_list: true,
+            actions: "move".into(),
+        }));
+        assert!(app.external_drop.is_none());
+        assert!(
+            app.banner
+                .as_ref()
+                .is_some_and(|(message, _)| message == app.strings.external_drop_move_rejected)
+        );
+        let _ = app.update(Message::Dnd(DndEvent::Enter {
+            x: folder_point.0,
+            y: folder_point.1,
+            accepted: false,
+            has_uri_list: false,
+            actions: "copy".into(),
+        }));
+        assert!(
+            app.banner
+                .as_ref()
+                .is_some_and(|(message, _)| message == app.strings.unsupported_uri)
+        );
+        // Accepted drag hover follows motion and clears on leave.
+        let _ = app.update(Message::Dnd(DndEvent::Enter {
+            x: folder_point.0,
+            y: folder_point.1,
+            accepted: true,
+            has_uri_list: true,
+            actions: "copy".into(),
+        }));
+        assert_eq!(
+            app.external_drop.as_ref().map(|hover| &hover.target),
+            Some(&DropTarget::Folder(dest.clone()))
+        );
+        let _ = app.update(Message::Dnd(DndEvent::Motion {
+            x: empty_point.0,
+            y: empty_point.1,
+        }));
+        assert_eq!(
+            app.external_drop.as_ref().map(|hover| &hover.target),
+            Some(&DropTarget::Folder(root.clone()))
+        );
+        let _ = app.update(Message::Dnd(DndEvent::Leave));
+        assert!(app.external_drop.is_none());
+
+        // Drop onto hovered folder copies through the operation engine.
+        let payload = crate::fs_ops::external_drag_uri_list(&[root.join("src.txt")]).unwrap();
+        let _ = app.update(Message::Dnd(DndEvent::Drop {
+            x: folder_point.0,
+            y: folder_point.1,
+            payload: payload.clone(),
+            actions: "copy".into(),
+        }));
+        wait_for_file(&dest.join("src.txt"));
+
+        // Sidebar place destination.
+        let paths = app
+            .handle_external_drop_at(&payload, "copy", &DropTarget::Sidebar(side.clone()))
+            .unwrap();
+        assert_eq!(paths, vec![root.join("src.txt")]);
+        wait_for_file(&side.join("src.txt"));
+
+        // Non-file URI is ignored with diagnostic while valid files copy.
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, "two").unwrap();
+        let mixed = format!(
+            "https://example.org/x\r\n{}",
+            crate::fs_ops::external_drag_uri_list(&[outside]).unwrap()
+        );
+        app.banner = None;
+        app.drag = None;
+        app.handle_external_drop_at(&mixed, "copy", &DropTarget::Folder(root.clone()))
+            .unwrap();
+        wait_for_file(&root.join("outside.txt"));
+        assert!(
+            app.banner
+                .as_ref()
+                .is_some_and(|(message, _)| message == app.strings.unsupported_uri)
+        );
+        // Move-only and Trash rejections produce localized errors.
+        app.banner = None;
+        let _ = app.update(Message::Dnd(DndEvent::Drop {
+            x: sidebar_x,
+            y: body_top + 8.0 + 32.0 + 14.0,
+            payload: payload.clone(),
+            actions: "copy".into(),
+        }));
+        assert!(
+            app.banner
+                .as_ref()
+                .is_some_and(|(message, _)| message == app.strings.trash_not_drop_target)
+        );
+        assert_eq!(
+            app.handle_external_drop_at(&payload, "move", &DropTarget::Folder(root.clone())),
+            Err(app.strings.external_drop_move_rejected.to_owned())
+        );
+        assert_eq!(
+            app.handle_external_drop_at(&payload, "copy", &DropTarget::Trash),
+            Err(app.strings.trash_not_drop_target.to_owned())
+        );
+    }
+
+    /// REQ: FR-FILES-020 — leaving the window during an in-app drag hands the
+    /// selected items to the external drag source transport; non-started drags
+    /// are discarded.
+    #[test]
+    fn cursor_left_starts_external_drag_from_started_drag() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.txt"), "x").unwrap();
+        std::fs::write(root.join("b.txt"), "y").unwrap();
+        let mut app = temp_app(root);
+        app.entries = list_directory(root, false, &default_data_dirs()).unwrap();
+        let a_index = app
+            .entries
+            .iter()
+            .position(|entry| entry.name == "a.txt")
+            .unwrap();
+        let b_index = app
+            .entries
+            .iter()
+            .position(|entry| entry.name == "b.txt")
+            .unwrap();
+        app.selection.click(&app.entries, a_index, false, false);
+        assert_eq!(
+            app.external_drag_payload().unwrap(),
+            "file://".to_owned() + &root.join("a.txt").to_string_lossy() + "\r\n"
+        );
+        app.selection.click(&app.entries, b_index, true, false);
+        let multi = app.external_drag_payload().unwrap();
+        assert!(multi.contains(&format!("file://{}\r\n", root.join("a.txt").display())));
+        assert!(multi.contains(&format!("file://{}\r\n", root.join("b.txt").display())));
+        assert_eq!(multi.matches("\r\n").count(), 2);
+        app.drag = Some(InAppDrag {
+            sources: vec![root.join("a.txt")],
+            press_index: 0,
+            press_pos: (1.0, 1.0),
+            pointer: (20.0, 20.0),
+            started: true,
+            hover: DropTarget::None,
+        });
+        let _ = app.update(Message::CursorLeft);
+        assert!(app.drag.is_none());
+        assert!(app.banner.is_none());
+
+        app.drag = Some(InAppDrag {
+            sources: vec![root.join("a.txt")],
+            press_index: 0,
+            press_pos: (10.0, 10.0),
+            pointer: (20.0, 20.0),
+            started: false,
+            hover: DropTarget::None,
+        });
+        let _ = app.update(Message::CursorMoved { x: 300.0, y: 60.0 });
+        assert!(app.drag.as_ref().is_some_and(|drag| drag.started));
+        let _ = app.update(Message::CursorMoved { x: -5.0, y: 60.0 });
+        assert!(app.drag.is_none());
+        assert!(app.banner.is_none());
+
+        app.drag = Some(InAppDrag {
+            sources: vec![root.join("a.txt")],
+            press_index: 0,
+            press_pos: (1.0, 1.0),
+            pointer: (2.0, 2.0),
+            started: false,
+            hover: DropTarget::None,
+        });
+        let _ = app.update(Message::CursorLeft);
+        assert!(app.drag.is_none());
     }
 }
