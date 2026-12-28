@@ -63,6 +63,13 @@ fn dependency_audit_and_install_target() {
         "assets/file.png",
         "assets/symlink.png",
         "assets/trash.png",
+        "assets/nav-back.png",
+        "assets/nav-forward.png",
+        "assets/nav-up.png",
+        "assets/toolbar-search.png",
+        "assets/toolbar-grid.png",
+        "assets/toolbar-list.png",
+        "assets/toolbar-sort.png",
     ] {
         assert!(repo_path(icon).is_file(), "missing bundled icon {icon}");
     }
