@@ -2,6 +2,7 @@
 //! FR-FILES-002/004/005/007/013/017).
 
 use std::path::Path;
+use std::time::Duration;
 
 use foxycat_ui::iced::alignment;
 use foxycat_ui::iced::mouse;
@@ -10,7 +11,7 @@ use foxycat_ui::iced::widget::text::{LineHeight, Shaping};
 use foxycat_ui::iced::widget::text_input::{Status as TextInputStatus, Style as TextInputStyle};
 use foxycat_ui::iced::widget::{
     Space, button, column, container, image as image_widget, mouse_area, row, scrollable, stack,
-    text, text_input,
+    text, text_input, tooltip,
 };
 use foxycat_ui::iced::{
     Alignment, Background, Border, Color, Element, Event as IcedEvent, Length, Pixels, Point,
@@ -29,6 +30,14 @@ use crate::model::{
     ConfirmKind, ContextAction, ContextTarget, DropTarget, ViewMetrics, ViewMode, context_actions,
     file_type_label, sidebar_width, status_height, toolbar_height, truncate_text,
 };
+
+const ICON_NAV_BACK: &[u8] = include_bytes!("../assets/nav-back.png");
+const ICON_NAV_FORWARD: &[u8] = include_bytes!("../assets/nav-forward.png");
+const ICON_NAV_UP: &[u8] = include_bytes!("../assets/nav-up.png");
+const ICON_SEARCH: &[u8] = include_bytes!("../assets/toolbar-search.png");
+const ICON_GRID: &[u8] = include_bytes!("../assets/toolbar-grid.png");
+const ICON_LIST: &[u8] = include_bytes!("../assets/toolbar-list.png");
+const ICON_SORT: &[u8] = include_bytes!("../assets/toolbar-sort.png");
 
 fn token_color(color: TokenColor) -> Color {
     style::to_iced_color(color)
@@ -67,6 +76,35 @@ fn dialog_container(tokens: &FoxyTheme) -> foxycat_ui::iced::widget::container::
             0.12,
         )))),
         border: flat_border(tokens.radii.large),
+        ..Default::default()
+    }
+}
+
+/// Inset rounded location/breadcrumb field inside the toolbar, matching
+/// Dolphin's location bar while staying borderless.
+fn location_bar(tokens: &FoxyTheme) -> foxycat_ui::iced::widget::container::Style {
+    foxycat_ui::iced::widget::container::Style {
+        text_color: Some(token_color(tokens.colors.text)),
+        background: Some(Background::Color(token_color(style::mix(
+            tokens.colors.surface,
+            tokens.colors.background,
+            0.82,
+        )))),
+        border: flat_border(tokens.radii.small),
+        ..Default::default()
+    }
+}
+
+/// Borderless elevated tooltip surface for icon-only toolbar actions.
+fn tooltip_container(tokens: &FoxyTheme) -> foxycat_ui::iced::widget::container::Style {
+    foxycat_ui::iced::widget::container::Style {
+        text_color: Some(token_color(tokens.colors.text)),
+        background: Some(Background::Color(token_color(style::mix(
+            tokens.colors.surface,
+            tokens.colors.text,
+            0.06,
+        )))),
+        border: flat_border(tokens.radii.small),
         ..Default::default()
     }
 }
@@ -559,18 +597,34 @@ fn toolbar_button<'a>(
         .into()
 }
 
-fn toolbar_glyph_button<'a>(
+fn toolbar_icon_button<'a>(
     tokens: &'a FoxyTheme,
+    icon: &'static [u8],
     label: &'static str,
     message: Message,
     active: bool,
 ) -> Element<'a, Message> {
     let tokens_clone = tokens.clone();
-    button(text(label).size(tokens.typography.font_size_large))
-        .on_press(message)
-        .padding([4.0, 9.0])
-        .style(move |_, status| flat_button(&tokens_clone, active, status))
-        .into()
+    let tooltip_tokens = tokens.clone();
+    let handle = foxycat_ui::iced::widget::image::Handle::from_bytes(icon);
+    let button = button(
+        image_widget(handle)
+            .width(Length::Fixed(20.0))
+            .height(Length::Fixed(20.0)),
+    )
+    .on_press(message)
+    .padding([6.0, 6.0])
+    .style(move |_, status| flat_button(&tokens_clone, active, status));
+    tooltip(
+        button,
+        text(label).size(tokens.typography.font_size_small),
+        tooltip::Position::Bottom,
+    )
+    .delay(Duration::from_millis(450))
+    .gap(6.0)
+    .padding(8.0)
+    .style(move |_| tooltip_container(&tooltip_tokens))
+    .into()
 }
 
 fn sidebar_entry<'a>(
@@ -969,19 +1023,27 @@ pub(crate) fn view_files(app: &FilesApp) -> Element<'_, Message> {
 
     // Toolbar.
     let mut toolbar_items: Vec<Element<'_, Message>> = Vec::new();
-    toolbar_items.push(toolbar_glyph_button(
+    toolbar_items.push(toolbar_icon_button(
         tokens,
-        "\u{2190}",
+        ICON_NAV_BACK,
+        strings.back,
         Message::Back,
         false,
     ));
-    toolbar_items.push(toolbar_glyph_button(
+    toolbar_items.push(toolbar_icon_button(
         tokens,
-        "\u{2192}",
+        ICON_NAV_FORWARD,
+        strings.forward,
         Message::Forward,
         false,
     ));
-    toolbar_items.push(toolbar_glyph_button(tokens, "\u{2191}", Message::Up, false));
+    toolbar_items.push(toolbar_icon_button(
+        tokens,
+        ICON_NAV_UP,
+        strings.up,
+        Message::Up,
+        false,
+    ));
     if app.location_editing {
         let input_tokens = tokens.clone();
         toolbar_items.push(
@@ -1038,10 +1100,14 @@ pub(crate) fn view_files(app: &FilesApp) -> Element<'_, Message> {
                     .into()
             }
         };
+        let location_tokens = tokens.clone();
         toolbar_items.push(
             container(crumb_scroll)
                 .width(Length::Fill)
-                .padding(0.0)
+                .height(Length::Fixed(32.0))
+                .padding([0.0, 6.0])
+                .align_y(Alignment::Center)
+                .style(move |_| location_bar(&location_tokens))
                 .into(),
         );
     }
@@ -1058,27 +1124,31 @@ pub(crate) fn view_files(app: &FilesApp) -> Element<'_, Message> {
                 .into(),
         );
     }
-    toolbar_items.push(toolbar_button(
+    toolbar_items.push(toolbar_icon_button(
         tokens,
-        strings.search.to_owned(),
+        ICON_SEARCH,
+        strings.search,
         Message::SearchToggle,
         app.search_open,
     ));
-    toolbar_items.push(toolbar_button(
+    toolbar_items.push(toolbar_icon_button(
         tokens,
-        strings.grid_view.to_owned(),
+        ICON_GRID,
+        strings.grid_view,
         Message::ViewGrid,
         app.settings.view == ViewMode::Grid,
     ));
-    toolbar_items.push(toolbar_button(
+    toolbar_items.push(toolbar_icon_button(
         tokens,
-        strings.list_view.to_owned(),
+        ICON_LIST,
+        strings.list_view,
         Message::ViewList,
         app.settings.view == ViewMode::List,
     ));
-    toolbar_items.push(toolbar_button(
+    toolbar_items.push(toolbar_icon_button(
         tokens,
-        strings.sort.to_owned(),
+        ICON_SORT,
+        strings.sort,
         Message::SortMenu,
         matches!(app.modal, Some(Modal::Sort)),
     ));
@@ -1091,7 +1161,7 @@ pub(crate) fn view_files(app: &FilesApp) -> Element<'_, Message> {
     )
     .width(Length::Fill)
     .height(Length::Fixed(toolbar_height(tokens)))
-    .padding([0.0, 8.0])
+    .padding([6.0, 8.0])
     .style(move |_| chrome_container(&toolbar_tokens));
 
     // Sidebar.
