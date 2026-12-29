@@ -1,7 +1,7 @@
 //! Filesystem listing, navigation, Freedesktop Trash, search, and recursive
 //! copy/move/delete operation engine (`SPEC-FILES-001` FR-FILES-003..012/018).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CString, OsString};
 use std::fs::{self, File, Metadata};
 use std::io;
@@ -194,12 +194,16 @@ fn entry_from_path(
     kind: EntryKind,
     meta: &Metadata,
     data_dirs: &[PathBuf],
+    icon_cache: &mut HashMap<String, Option<PathBuf>>,
 ) -> Entry {
     let is_dir = kind == EntryKind::Directory
         || (kind == EntryKind::Symlink && fs::metadata(path).is_ok_and(|m| m.is_dir()));
     let is_link = matches!(kind, EntryKind::Symlink | EntryKind::BrokenSymlink);
     let mime = detect_mime(path, is_dir, is_link);
-    let icon_path = resolve_system_icon(&mime, data_dirs);
+    let icon_path = icon_cache
+        .entry(mime.clone())
+        .or_insert_with(|| resolve_system_icon(&mime, data_dirs))
+        .clone();
     Entry {
         path: path.to_path_buf(),
         name,
@@ -227,6 +231,7 @@ pub fn list_directory(
     }
     let read = fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut entries = Vec::new();
+    let mut icon_cache = HashMap::new();
     for item in read {
         let Ok(item) = item else { continue };
         let name = item.file_name().to_string_lossy().into_owned();
@@ -249,6 +254,7 @@ pub fn list_directory(
             kind,
             &link_meta,
             data_dirs,
+            &mut icon_cache,
         ));
     }
     Ok(entries)
@@ -598,6 +604,7 @@ pub fn list_trash(data_home: &Path, data_dirs: &[PathBuf]) -> Result<Vec<Entry>,
         return Ok(Vec::new());
     }
     let mut entries = Vec::new();
+    let mut icon_cache = HashMap::new();
     let read = fs::read_dir(&info_dir).map_err(|e| e.to_string())?;
     for item in read.flatten() {
         let Some(fname) = item.file_name().to_str().map(str::to_owned) else {
@@ -628,7 +635,7 @@ pub fn list_trash(data_home: &Path, data_dirs: &[PathBuf]) -> Result<Vec<Entry>,
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| trash_name.to_owned());
-        let mut entry = entry_from_path(&trash_path, name, kind, &meta, data_dirs);
+        let mut entry = entry_from_path(&trash_path, name, kind, &meta, data_dirs, &mut icon_cache);
         entry.trash = Some(TrashInfo {
             original_path: original,
             deletion_date: date,
@@ -1203,12 +1210,14 @@ pub fn entry_from_search_hit(hit: &SearchHit, data_dirs: &[PathBuf]) -> Option<E
     } else {
         kind
     };
+    let mut icon_cache = HashMap::new();
     Some(entry_from_path(
         &hit.path,
         hit.name.clone(),
         kind,
         &link_meta,
         data_dirs,
+        &mut icon_cache,
     ))
 }
 
