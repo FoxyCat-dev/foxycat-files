@@ -79,6 +79,7 @@ pub struct FilesStrings {
     pub unsupported_uri: &'static str,
     pub trash_not_drop_target: &'static str,
     pub invalid_drop_target: &'static str,
+    pub dragging_items: &'static str,
     pub invalid_directory: &'static str,
     pub home_fallback: &'static str,
 }
@@ -154,6 +155,7 @@ const EN: FilesStrings = FilesStrings {
     unsupported_uri: "Ignored unsupported URI in drop",
     trash_not_drop_target: "Trash accepts only in-app drops",
     invalid_drop_target: "Invalid drop target",
+    dragging_items: "Dragging",
     invalid_directory: "Directory does not exist or cannot be read",
     home_fallback: "Falling back to Home",
 };
@@ -229,6 +231,7 @@ const JA: FilesStrings = FilesStrings {
     unsupported_uri: "対応していない URI を無視しました",
     trash_not_drop_target: "ゴミ箱へはアプリ内ドラッグのみ受け付けます",
     invalid_drop_target: "無効なドロップ先です",
+    dragging_items: "ドラッグ中",
     invalid_directory: "フォルダーが存在しないか読み取れません",
     home_fallback: "ホームへ戻ります",
 };

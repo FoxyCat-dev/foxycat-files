@@ -1247,8 +1247,28 @@ pub(crate) fn view_files(app: &FilesApp) -> Element<'_, Message> {
     // Status bar.
     let item_count = app.items().len();
     let selected = app.selection.count();
+    let drag_feedback = if app.external_drag_sources.is_empty() {
+        String::new()
+    } else {
+        let names: Vec<String> = app
+            .external_drag_sources
+            .iter()
+            .map(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned())
+            })
+            .collect();
+        let shown = names.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+        let more = if names.len() > 2 {
+            format!(" +{}", names.len() - 2)
+        } else {
+            String::new()
+        };
+        format!("  \u{2022}  {} {shown}{more}", strings.dragging_items)
+    };
     let status_text = format!(
-        "{item_count} {}  \u{2022}  {selected} {}",
+        "{item_count} {}  \u{2022}  {selected} {}{drag_feedback}",
         strings.items, strings.selected
     );
     let status_tokens = tokens.clone();

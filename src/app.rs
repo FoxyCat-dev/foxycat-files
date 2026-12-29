@@ -319,6 +319,7 @@ pub struct FilesApp {
     pub(crate) window_size: Size,
     pub(crate) drag: Option<InAppDrag>,
     pub(crate) external_drop: Option<ExternalDropHover>,
+    pub(crate) external_drag_sources: Vec<PathBuf>,
     pub(crate) collapse_on_release: Option<usize>,
     pub(crate) dnd: DndClient,
     pub(crate) modifiers: Modifiers,
@@ -404,6 +405,7 @@ pub fn run_files(locale: Locale, initial_arg: Option<String>) -> Result<(), Stri
             window_size: initial_size,
             drag: None,
             external_drop: None,
+            external_drag_sources: Vec::new(),
             collapse_on_release: None,
             dnd: dnd.clone(),
             modifiers: Modifiers::NONE,
@@ -2032,6 +2034,8 @@ impl FilesApp {
                 if let Err(error) = self.dnd.start_drag(payload) {
                     debug!(%error, "failed to start external drag");
                     self.banner = Some((format!("{}: {error}", self.strings.error), true));
+                } else {
+                    self.external_drag_sources = sources.to_vec();
                 }
             }
             Err(error) => {
@@ -2097,8 +2101,12 @@ impl FilesApp {
                     self.banner = Some((error, true));
                 }
             }
-            DndEvent::SourceTarget { .. } | DndEvent::SourceFinished { .. } => {}
+            DndEvent::SourceTarget { .. } => {}
+            DndEvent::SourceFinished { .. } => {
+                self.external_drag_sources.clear();
+            }
             DndEvent::Error(error) => {
+                self.external_drag_sources.clear();
                 self.banner = Some((format!("{}: {error}", self.strings.error), true));
             }
         }
@@ -2293,6 +2301,7 @@ mod tests {
             window_size: Size::new(1000.0, 540.0),
             drag: None,
             external_drop: None,
+            external_drag_sources: Vec::new(),
             collapse_on_release: None,
             dnd: DndClient::new(),
             modifiers: Modifiers::NONE,
@@ -2714,7 +2723,13 @@ mod tests {
         });
         let _ = app.update(Message::CursorLeft);
         assert!(app.drag.is_none());
+        assert_eq!(app.external_drag_sources, vec![root.join("a.txt")]);
         assert!(app.banner.is_none());
+        let _ = app.update(Message::Dnd(DndEvent::SourceFinished {
+            dropped: true,
+            action: "copy".into(),
+        }));
+        assert!(app.external_drag_sources.is_empty());
 
         app.drag = Some(InAppDrag {
             sources: vec![root.join("a.txt")],
